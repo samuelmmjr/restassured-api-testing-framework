@@ -1,0 +1,67 @@
+# Pipeline equivalente para Azure DevOps.
+# Para usar: Azure DevOps > Pipelines > New pipeline > GitHub > este repositório > Existing YAML.
+trigger:
+  branches:
+    include: [main]
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  MAVEN_CACHE_FOLDER: $(Pipeline.Workspace)/.m2/repository
+  MAVEN_OPTS: -Dmaven.repo.local=$(MAVEN_CACHE_FOLDER)
+  BASE_URL: http://localhost:3000
+
+steps:
+  - task: Cache@2
+    displayName: Cache do Maven
+    inputs:
+      key: 'maven | "$(Agent.OS)" | pom.xml'
+      path: $(MAVEN_CACHE_FOLDER)
+
+  - task: NodeTool@0
+    displayName: Configurar Node
+    inputs:
+      versionSpec: "22.x"
+
+  - script: |
+      npx -y serverest@latest --port 3000 --nodoc > serverest.log 2>&1 &
+      for i in $(seq 1 30); do
+        curl -sf http://localhost:3000/usuarios > /dev/null && echo "ServeRest no ar" && exit 0
+        sleep 2
+      done
+      echo "ServeRest não subiu"; cat serverest.log; exit 1
+    displayName: Subir ServeRest local
+
+  - task: Maven@4
+    displayName: Rodar testes
+    inputs:
+      mavenPomFile: pom.xml
+      goals: test
+      options: -B $(MAVEN_OPTS)
+      javaHomeOption: JDKVersion
+      jdkVersionOption: "1.21"
+      # Mostra o resultado de cada teste na aba "Tests" do Azure DevOps
+      publishJUnitResults: true
+      testResultsFiles: "**/surefire-reports/TEST-*.xml"
+
+  - task: Maven@4
+    displayName: Gerar relatório Allure
+    condition: always()
+    inputs:
+      mavenPomFile: pom.xml
+      goals: allure:report
+      options: -B $(MAVEN_OPTS)
+      javaHomeOption: JDKVersion
+      jdkVersionOption: "1.21"
+
+  - task: PublishPipelineArtifact@1
+    displayName: Publicar relatório Allure
+    condition: always()
+    inputs:
+      targetPath: target/site/allure-maven-plugin
+      artifact: allure-report
