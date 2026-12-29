@@ -1,0 +1,83 @@
+name: Performance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      atraso_ms:
+        description: "Atraso de rede artificial em ms, para ver o limite de p95 reprovar (ex.: 20). 0 desliga."
+        required: false
+        default: "0"
+
+concurrency:
+  group: performance-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  k6:
+    name: k6 (${{ matrix.teste }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      # Um job por teste: cada um tem a máquina só para si e um não altera o tempo do outro
+      fail-fast: false
+      matrix:
+        teste: [carga, pico]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - uses: grafana/setup-k6-action@v1
+        with:
+          k6-version: "2.4.0"
+
+      # Versão fixa: os limites foram medidos nela. Ao atualizar, meça de novo.
+      - name: Subir ServeRest local
+        run: |
+          npx -y serverest@3.8.0 --port 3000 --nodoc > serverest.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:3000/usuarios > /dev/null && echo "ServeRest no ar" && exit 0
+            sleep 2
+          done
+          echo "ServeRest não subiu"; cat serverest.log; exit 1
+
+      - name: Simular rede lenta
+        if: inputs.atraso_ms > 0
+        env:
+          ATRASO_MS: ${{ inputs.atraso_ms }}
+        run: sudo tc qdisc add dev lo root netem delay "${ATRASO_MS}ms"
+
+      # O k6 sai com código 99 quando um limite estoura; o pipefail do "shell: bash" preserva esse código
+      - name: Rodar k6
+        shell: bash
+        env:
+          TESTE: ${{ matrix.teste }}
+          K6_NO_COLOR: "true"
+          K6_WEB_DASHBOARD: "true"
+          K6_WEB_DASHBOARD_PORT: "-1"
+          K6_WEB_DASHBOARD_PERIOD: 1s
+          K6_WEB_DASHBOARD_EXPORT: relatorio-${{ matrix.teste }}.html
+        run: k6 run --quiet "performance/$TESTE.js" | tee resumo.txt
+
+      - name: Mostrar resultado no resumo do job
+        if: ${{ !cancelled() }}
+        env:
+          TESTE: ${{ matrix.teste }}
+        run: |
+          { echo "### k6: $TESTE"; echo '```'; cat resumo.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publicar relatório HTML
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: k6-${{ matrix.teste }}
+          path: relatorio-${{ matrix.teste }}.html
+          retention-days: 14
